@@ -294,6 +294,29 @@ func TestAFootnoteInNestedListsAndCellsIsWrittenOnce(t *testing.T) {
 	}
 }
 
+// A cell whose only block is not a paragraph keeps it: unwrapping applies to a
+// lone PARAGRAPH, not to any lone block.
+func TestACellHoldingOneNonParagraphBlockIsKept(t *testing.T) {
+	for name, blk := range map[string]richdoc.Block{
+		"code":  richdoc.CodeBlock{Text: "onlycode"},
+		"quote": richdoc.BlockQuote{Blocks: []richdoc.Block{richdoc.Paragraph{Inlines: runs("onlyquote")}}},
+		"list": richdoc.List{Items: []richdoc.ListItem{
+			{Blocks: []richdoc.Block{richdoc.Paragraph{Inlines: runs("onlyitem")}}},
+		}},
+	} {
+		b, err := Write(&richdoc.Document{Blocks: []richdoc.Block{
+			richdoc.Table{Rows: [][]richdoc.Cell{{{Blocks: []richdoc.Block{blk}}}}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"code": "onlycode", "quote": "onlyquote", "list": "onlyitem"}[name]
+		if !strings.Contains(string(b), want) || strings.Contains(string(b), "<td></td>") {
+			t.Errorf("%s: the cell lost its block:\n%s", name, b)
+		}
+	}
+}
+
 // ⛔ RAW CONTENT IS KEPT ONLY FOR THE FORMATS THIS PAIR UNDERSTANDS. The model
 // says a converter may drop a raw node for another format, and dropping it is
 // the honest thing: writing LaTeX source into an HTML page would put the
