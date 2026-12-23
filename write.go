@@ -55,7 +55,40 @@ import (
 //     DROPPED otherwise, which is what the model says a converter may do with a
 //     format it cannot render.
 func Write(d *richdoc.Document) ([]byte, error) {
-	var w writer
+	return WriteWith(d, WriteOptions{})
+}
+
+// WriteOptions says how [WriteWith] treats the document.
+type WriteOptions struct {
+	// Untrusted says the document came from somewhere that may be hostile (a
+	// PDF, a mail, a stranger's file) and the page is going to be OPENED.
+	//
+	// ⛔ Write is a fidelity writer: it writes a link's URL as the model has it
+	// and a raw html, svg or math node verbatim, which is right for a document
+	// that is going to be written back out and wrong for one that is going to a
+	// browser. With Untrusted:
+	//
+	//   - a link's href is kept only when it is http, https, mailto, relative
+	//     or a #fragment; any other link is written as its text, so the words
+	//     are not lost with the URL ("javascript:", "data:", "vbscript:", "file:"
+	//     and a scheme written with control characters are all dropped);
+	//   - an image's src is kept only for those plus data:image/png, jpeg and
+	//     gif, and ONLY when it names no host, so the page loads no other
+	//     origin: an http(s) or protocol-relative src is dropped, and the
+	//     image is written as its alt text;
+	//   - RawBlock and RawInline are dropped, whatever their format.
+	//
+	// The scheme is compared after trimming surrounding spaces and
+	// case-folding. A URL holding ANY control character (tab and line breaks
+	// included, which a browser would silently strip from "java\tscript:") is
+	// refused, and so is a text that is not a valid scheme before its first
+	// ':', rather than guessed at.
+	Untrusted bool
+}
+
+// WriteWith is [Write] with options.
+func WriteWith(d *richdoc.Document, opt WriteOptions) ([]byte, error) {
+	w := writer{untrusted: opt.Untrusted}
 	body := w.blocks(blocksOf(d), 0)
 
 	var b strings.Builder
@@ -105,6 +138,7 @@ func metaOf(d *richdoc.Document, key string) string {
 // a footnote is.
 type writer struct {
 	footnotes []string
+	untrusted bool
 }
 
 // notes renders the collected footnote bodies, numbered in reference order.
@@ -214,7 +248,7 @@ func (w *writer) block(b richdoc.Block, depth int) string {
 		return fmt.Sprintf("%s<p class=\"math display\">\\[%s\\]</p>", pad, esc(n.TeX))
 
 	case richdoc.RawBlock:
-		if keepsRaw(n.Format) {
+		if keepsRaw(n.Format) && !w.untrusted {
 			return pad + n.Text
 		}
 		// Falls through to the empty return below, which is the ONE path that
@@ -484,6 +518,9 @@ func (w *writer) inline(in richdoc.Inline) string {
 		// collapse on the way back whatever this writes.
 		return fmt.Sprintf("<code%s>%s</code>", classAttr(n.Classes), escFlow(n.Value))
 	case richdoc.Link:
+		if w.untrusted && !safeLink(n.URL) {
+			return w.inlines(n.Inlines)
+		}
 		return fmt.Sprintf("<a%s%s>%s</a>",
 			attrOf("href", n.URL), titleAttr(n.Title), w.inlines(n.Inlines))
 	case richdoc.Image:
@@ -493,7 +530,7 @@ func (w *writer) inline(in richdoc.Inline) string {
 	case richdoc.LineBreak:
 		return "<br>"
 	case richdoc.RawInline:
-		if keepsRaw(n.Format) {
+		if keepsRaw(n.Format) && !w.untrusted {
 			return n.Text
 		}
 		// Falls through to the empty return below, as RawBlock does.
@@ -523,6 +560,9 @@ func (w *writer) inline(in richdoc.Inline) string {
 // four fields Parse does not read back: what lays the page out does read them,
 // and dropping them would lose what the author wrote.
 func (w *writer) image(n richdoc.Image) string {
+	if w.untrusted && !safeImage(n.URL) {
+		return escFlow(n.Alt)
+	}
 	out := "<img" + attrOf("src", n.URL) + attrOf("alt", n.Alt) + titleAttr(n.Title)
 	if n.Width != "" {
 		out += attrOf("width", n.Width)
