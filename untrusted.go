@@ -9,20 +9,19 @@ import "strings"
 type urlKind int
 
 const (
-	urlRefused  urlKind = iota // a scheme off the list, or text that is no scheme
+	urlRefused  urlKind = iota // holds a control character
 	urlRelative                // no scheme: a path, a query or a #fragment
 	urlNetwork                 // protocol-relative: //host/path
-	urlScheme                  // a scheme, in urlScheme's own return
+	urlScheme                  // a scheme, returned lowercased beside it
 )
 
 // classify reads a URL: surrounding spaces are trimmed, any control character
-// refuses it, and the text before the first ':' is the scheme. It returns the
-// lowercased scheme ("" when there is none) and the text after the colon.
+// refuses it, and the text before the first ':' (when no '/', '?', '#' or
+// backslash comes first) is the scheme. It returns the lowercased scheme and
+// the text after the colon.
 //
-// ⛔ The text before the first ':' is a scheme only when it is made of the
-// scheme alphabet. "java\x00script:alert(1)" is not one and is REFUSED here
-// rather than read as a relative path, because a browser that reads it
-// differently from us is the whole attack.
+// ⛔ The scheme is NOT checked for being well formed: the callers compare it
+// with a short allow-list, and "java script", "1http" or "" are on no list.
 func classify(raw string) (kind urlKind, scheme, rest string) {
 	// A control character ANYWHERE, tab and line breaks included, makes the
 	// URL something no author wrote. A browser would strip some of them and
@@ -37,31 +36,15 @@ func classify(raw string) (kind urlKind, scheme, rest string) {
 	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `/\`) || strings.HasPrefix(s, `\/`) {
 		return urlNetwork, "", s
 	}
-	i := strings.IndexAny(s, ":/?#\\")
-	if i < 0 || s[i] != ':' {
-		return urlRelative, "", s
-	}
-	name := s[:i]
-	if !validScheme(name) {
-		return urlRefused, "", ""
-	}
-	return urlScheme, strings.ToLower(name), s[i+1:]
-}
-
-func validScheme(s string) bool {
-	if s == "" {
-		return false
-	}
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
-		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
-		default:
-			return false
+		switch s[i] {
+		case ':':
+			return urlScheme, strings.ToLower(s[:i]), s[i+1:]
+		case '/', '?', '#', '\\':
+			return urlRelative, "", s
 		}
 	}
-	return true
+	return urlRelative, "", s
 }
 
 // safeLink says whether an untrusted document may link to raw.

@@ -42,6 +42,11 @@ func TestLinkSchemes(t *testing.T) {
 		{"ftp://h/x", false},
 		{"1http://x", false},
 		{":x", false},
+		{"plain", true},
+		{"a\x00b", false},
+		{"a\x7fb", false},
+		{"a\x1fb", false},
+		{"a b:c", false},
 	}
 	for _, c := range cases {
 		if got := safeLink(c.url); got != c.keep {
@@ -70,6 +75,12 @@ func TestImageSources(t *testing.T) {
 		{`\\tracker.example/p.png`, false},
 		{"javascript:x", false},
 		{"java\x00script:x", false},
+		{"foo:image/png;base64,AA", false},
+		{"a\x00b", false},
+		{"0\x02\x00", false},
+		{"a\x7fb", false},
+		{"a\x1fb", false},
+		{"plain", true},
 	}
 	for _, c := range cases {
 		if got := safeImage(c.url); got != c.keep {
@@ -124,8 +135,10 @@ func TestTrustedIsUnchanged(t *testing.T) {
 	if !bytes.Equal(a, b) {
 		t.Error("Write and WriteWith with zero options differ")
 	}
-	if !strings.Contains(string(a), "javascript:") {
-		t.Error("the trusted writer is a fidelity writer and keeps the link")
+	for _, kept := range []string{"javascript:", "<script>alert(2)</script>", "<svg onload=alert(3)></svg>", "<img src=x onerror=alert(1)>", "https://tracker.example/p.png"} {
+		if !strings.Contains(string(a), kept) {
+			t.Errorf("the trusted writer is a fidelity writer and keeps %q", kept)
+		}
 	}
 }
 
