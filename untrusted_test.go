@@ -190,3 +190,33 @@ func FuzzUntrustedWrite(f *testing.F) {
 		checkSafe(t, b)
 	})
 }
+
+func benchDoc() *richdoc.Document {
+	var in []richdoc.Inline
+	for i := 0; i < 50; i++ {
+		in = append(in, richdoc.Text{Value: "word "},
+			richdoc.Link{URL: "https://example.org/a?b=c", Inlines: runs("link")},
+			richdoc.Link{URL: "javascript:x", Inlines: runs("bad")})
+	}
+	return &richdoc.Document{Blocks: []richdoc.Block{richdoc.Paragraph{Inlines: in}}}
+}
+
+func BenchmarkWrite(b *testing.B) {
+	d := benchDoc()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := WriteWith(d, WriteOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWriteUntrusted(b *testing.B) {
+	d := benchDoc()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := WriteWith(d, WriteOptions{Untrusted: true}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
