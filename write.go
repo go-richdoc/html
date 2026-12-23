@@ -292,13 +292,26 @@ func (w *writer) list(n richdoc.List, depth int) string {
 	// sub-list.
 	//
 	// So: tight only when every item can be written tight.
-	tight := n.Tight && w.everyItemIsOneParagraph(n.Items)
+	//
+	// ⛔ EACH ITEM IS RENDERED ONCE. Rendering has a side effect (a footnote's
+	// body is appended each time it is written) and a cost, so asking "is this
+	// item empty?" and "is it one paragraph?" by rendering it again, once per
+	// question and once per nesting level, took 3^depth renders — one footnote
+	// under ten nested lists gave 59 049 bodies and 1.8 MB.
+	items := make([][]liveBlock, len(n.Items))
+	tight := n.Tight
+	for i, item := range n.Items {
+		items[i] = w.renderLive(item.Blocks, depth+2)
+		if len(items[i]) > 1 || (len(items[i]) == 1 && !items[i][0].paragraph) {
+			tight = false
+		}
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s<%s%s%s>\n", pad, tag, start, classAttr(n.Classes))
-	for _, item := range n.Items {
+	for _, live := range items {
 		fmt.Fprintf(&b, "%s  <li>", pad)
-		b.WriteString(w.item(item, tight, depth+2))
+		b.WriteString(joinLive(live, tight, depth+2))
 		b.WriteString("</li>\n")
 	}
 	fmt.Fprintf(&b, "%s</%s>", pad, tag)
@@ -313,63 +326,62 @@ func (w *writer) list(n richdoc.List, depth int) string {
 // rendering, so a count said "not one paragraph" and the writer wrapped it in
 // <p>, while reading it back gave one paragraph and the next write unwrapped
 // it. The fuzz found it twice, in a list item and in a table cell.
-func (w *writer) live(bs []richdoc.Block) []richdoc.Block {
-	out := make([]richdoc.Block, 0, len(bs))
+//
+// A liveBlock is such a block with what it rendered to, so that nothing renders
+// twice: s is the whole block at the depth asked, and body is a paragraph's
+// inlines alone, for a tight item or a cell that unwraps it.
+type liveBlock struct {
+	s, body   string
+	paragraph bool
+}
+
+func (w *writer) renderLive(bs []richdoc.Block, depth int) []liveBlock {
+	out := make([]liveBlock, 0, len(bs))
 	for _, b := range bs {
-		if w.block(b, 0) != "" {
-			out = append(out, b)
+		if p, ok := b.(richdoc.Paragraph); ok {
+			body := w.flow(p.Inlines)
+			if body == "" {
+				continue
+			}
+			pad := strings.Repeat("  ", depth)
+			out = append(out, liveBlock{
+				s:         fmt.Sprintf("%s<p%s>%s</p>", pad, classAttr(p.Classes), body),
+				body:      body,
+				paragraph: true,
+			})
+			continue
+		}
+		if s := w.block(b, depth); s != "" {
+			out = append(out, liveBlock{s: s})
 		}
 	}
 	return out
 }
 
-// everyItemIsOneParagraph says whether a list can be written tight: an item
-// holding anything but a single paragraph needs a <p> or a nested block, and
-// either one makes the list loose when it is read back.
+// joinLive writes an item's or a cell's blocks: a lone paragraph unwrapped when
+// tight, nothing for an empty one, and otherwise the blocks on their own lines.
 //
-// An EMPTY item does not force loose — it writes as <li></li>, which carries no
-// paragraph at all.
-func (w *writer) everyItemIsOneParagraph(items []richdoc.ListItem) bool {
-	for _, item := range items {
-		live := w.live(item.Blocks)
-		switch len(live) {
-		case 0:
-			continue
-		case 1:
-			if _, ok := live[0].(richdoc.Paragraph); ok {
-				continue
-			}
-			return false
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// item renders one list item's blocks. A tight item unwraps a lone paragraph,
-// because a <p> inside an <li> is what makes a list loose.
-func (w *writer) item(item richdoc.ListItem, tight bool, depth int) string {
-	live := w.live(item.Blocks)
-	if tight && len(live) == 1 {
-		if p, ok := live[0].(richdoc.Paragraph); ok {
-			return w.flow(p.Inlines)
-		}
-	}
-	// ⛔ An empty item is still an item. Writing nothing inside the <li> keeps
-	// the bullet, which is what an empty bullet looks like; writing a paragraph
-	// would put a blank line in the middle of the list.
-	//
-	// ⛔ And "empty" is what the blocks RENDER to, not how many there are. An
-	// item holding one paragraph of nothing but space has a block and renders
-	// to nothing, and the first version wrote `<li>\n\n  </li>` for it — which
-	// reads back as `<li></li>` and made the second pass differ. The fuzz found
-	// it; counting blocks would never have.
-	body := w.blocks(item.Blocks, depth)
-	if body == "" {
+// ⛔ An empty item is still an item. Writing nothing inside the <li> keeps the
+// bullet, which is what an empty bullet looks like; writing a paragraph would
+// put a blank line in the middle of the list.
+//
+// ⛔ And "empty" is what the blocks RENDER to, not how many there are. An item
+// holding one paragraph of nothing but space has a block and renders to nothing,
+// and the first version wrote `<li>\n\n  </li>` for it — which reads back as
+// `<li></li>` and made the second pass differ. The fuzz found it; counting
+// blocks would never have.
+func joinLive(live []liveBlock, tight bool, depth int) string {
+	if len(live) == 0 {
 		return ""
 	}
-	return "\n" + body + "\n" + strings.Repeat("  ", depth-1)
+	if tight && len(live) == 1 && live[0].paragraph {
+		return live[0].body
+	}
+	parts := make([]string, len(live))
+	for i, l := range live {
+		parts[i] = l.s
+	}
+	return "\n" + strings.Join(parts, "\n") + "\n" + strings.Repeat("  ", depth-1)
 }
 
 // table renders a table with its caption, header and alignments.
@@ -412,18 +424,8 @@ func (w *writer) row(cells []richdoc.Cell, align []richdoc.Alignment, tag string
 // cell renders a cell's content, which is [richdoc.Cell.Content]'s answer: the
 // blocks when the producer filled them, and the flattened inlines otherwise.
 func (w *writer) cell(c richdoc.Cell, depth int) string {
-	blocks := w.live(c.Content())
-	if len(blocks) == 1 {
-		if p, ok := blocks[0].(richdoc.Paragraph); ok {
-			return w.flow(p.Inlines)
-		}
-	}
-	// Empty is what the blocks RENDER to, as in item above.
-	body := w.blocks(blocks, depth)
-	if body == "" {
-		return ""
-	}
-	return "\n" + body + "\n" + strings.Repeat("  ", depth-1)
+	// Rendered once, and empty is what the blocks RENDER to, as in a list item.
+	return joinLive(w.renderLive(c.Content(), depth), true, depth)
 }
 
 // spanAttr writes colspan and rowspan, which Parse reads back.
