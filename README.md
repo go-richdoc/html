@@ -24,6 +24,34 @@ A complete document and not a fragment, because the thing that lays HTML out —
 document, and because `Parse` reads the head: the language off `<html lang>`,
 the title off `<title>`, and author, description and date off `<meta name>`.
 
+### ⛔ Writing a page that will be opened: `WriteWith(doc, WriteOptions{Untrusted: true})`
+
+`Write` is a fidelity writer: a link's URL and a raw `html`/`svg`/`math` node go
+out as the model holds them. For a document from a PDF, a mail or a stranger,
+use `WriteWith` with `Untrusted`:
+
+```go
+page, err := html.WriteWith(doc, html.WriteOptions{Untrusted: true})
+```
+
+- `href` is kept only for `http`, `https`, `mailto`, relative links and
+  `#fragment`; any other link (`javascript:`, `data:`, `vbscript:`, `file:`…)
+  is written as its text, so the words are not lost with the URL.
+- `img` `src` is kept only for a relative reference or `data:image/png`,
+  `jpeg` or `gif`; an `http(s)` or protocol-relative source is dropped to the
+  alt text, so opening the page sends no request to another origin.
+- `RawBlock` and `RawInline` are dropped, whatever their format.
+- The scheme is compared after trimming spaces and case-folding; a URL holding
+  any control character, or a text that is no valid scheme before its first
+  `:`, is refused. Text and attributes are escaped as in `Write`.
+
+`FuzzUntrustedWrite` parses the output with `x/net/html` and fails on a
+`script`, `iframe`, `object`, `embed`, `svg` or `math` element, an `on*`
+attribute, or an `href`/`src` outside the list; its corpus is under
+`testdata/fuzz/`. Added in v0.6.0 (the first fuzz input it found was a
+`src` of `0\x02\x00`, which the HTML parser rewrites, so control characters are
+refused rather than stripped).
+
 ### What does not survive a round trip
 
 Named, rather than left to be discovered. `Parse` does not read these back:

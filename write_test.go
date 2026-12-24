@@ -269,6 +269,54 @@ func TestAFootnoteBecomesAReferenceAndASection(t *testing.T) {
 	}
 }
 
+// ⛔ EACH ITEM AND EACH CELL IS RENDERED ONCE. Rendering appends a footnote's
+// body, so a container that rendered its content to ask a question and again to
+// write it wrote the note three times per list level: ten nested lists gave
+// 3^10 bodies and 1.8 MB from one footnote (review of #24).
+func TestAFootnoteInNestedListsAndCellsIsWrittenOnce(t *testing.T) {
+	note := richdoc.Footnote{Blocks: []richdoc.Block{richdoc.Paragraph{Inlines: runs("the note")}}}
+	var inner richdoc.Block = richdoc.Paragraph{Inlines: []richdoc.Inline{richdoc.Text{Value: "x"}, note}}
+	for i := 0; i < 40; i++ {
+		inner = richdoc.List{Items: []richdoc.ListItem{{Blocks: []richdoc.Block{inner}}}}
+	}
+	table := richdoc.Table{Rows: [][]richdoc.Cell{{{Blocks: []richdoc.Block{inner}}}}}
+	for _, opt := range []WriteOptions{{}, {Untrusted: true}} {
+		b, err := WriteWith(&richdoc.Document{Blocks: []richdoc.Block{inner, table}}, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(b), "the note"); n != 2 {
+			t.Errorf("%+v: the note is written %d times, want 2", opt, n)
+		}
+		if len(b) > 64<<10 {
+			t.Errorf("%+v: %d bytes for two footnotes", opt, len(b))
+		}
+	}
+}
+
+// A cell whose only block is not a paragraph keeps it: unwrapping applies to a
+// lone PARAGRAPH, not to any lone block.
+func TestACellHoldingOneNonParagraphBlockIsKept(t *testing.T) {
+	for name, blk := range map[string]richdoc.Block{
+		"code":  richdoc.CodeBlock{Text: "onlycode"},
+		"quote": richdoc.BlockQuote{Blocks: []richdoc.Block{richdoc.Paragraph{Inlines: runs("onlyquote")}}},
+		"list": richdoc.List{Items: []richdoc.ListItem{
+			{Blocks: []richdoc.Block{richdoc.Paragraph{Inlines: runs("onlyitem")}}},
+		}},
+	} {
+		b, err := Write(&richdoc.Document{Blocks: []richdoc.Block{
+			richdoc.Table{Rows: [][]richdoc.Cell{{{Blocks: []richdoc.Block{blk}}}}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"code": "onlycode", "quote": "onlyquote", "list": "onlyitem"}[name]
+		if !strings.Contains(string(b), want) || strings.Contains(string(b), "<td></td>") {
+			t.Errorf("%s: the cell lost its block:\n%s", name, b)
+		}
+	}
+}
+
 // ⛔ RAW CONTENT IS KEPT ONLY FOR THE FORMATS THIS PAIR UNDERSTANDS. The model
 // says a converter may drop a raw node for another format, and dropping it is
 // the honest thing: writing LaTeX source into an HTML page would put the

@@ -55,7 +55,40 @@ import (
 //     DROPPED otherwise, which is what the model says a converter may do with a
 //     format it cannot render.
 func Write(d *richdoc.Document) ([]byte, error) {
-	var w writer
+	return WriteWith(d, WriteOptions{})
+}
+
+// WriteOptions says how [WriteWith] treats the document.
+type WriteOptions struct {
+	// Untrusted says the document came from somewhere that may be hostile (a
+	// PDF, a mail, a stranger's file) and the page is going to be OPENED.
+	//
+	// ⛔ Write is a fidelity writer: it writes a link's URL as the model has it
+	// and a raw html, svg or math node verbatim, which is right for a document
+	// that is going to be written back out and wrong for one that is going to a
+	// browser. With Untrusted:
+	//
+	//   - a link's href is kept only when it is http, https, mailto, relative
+	//     or a #fragment; any other link is written as its text, so the words
+	//     are not lost with the URL ("javascript:", "data:", "vbscript:", "file:"
+	//     and a scheme written with control characters are all dropped);
+	//   - an image's src is kept only for those plus data:image/png, jpeg and
+	//     gif, and ONLY when it names no host, so the page loads no other
+	//     origin: an http(s) or protocol-relative src is dropped, and the
+	//     image is written as its alt text;
+	//   - RawBlock and RawInline are dropped, whatever their format.
+	//
+	// The scheme is compared after trimming surrounding spaces and
+	// case-folding. A URL holding ANY control character (tab and line breaks
+	// included, which a browser would silently strip from "java\tscript:") is
+	// refused, and so is a text that is not a valid scheme before its first
+	// ':', rather than guessed at.
+	Untrusted bool
+}
+
+// WriteWith is [Write] with options.
+func WriteWith(d *richdoc.Document, opt WriteOptions) ([]byte, error) {
+	w := writer{untrusted: opt.Untrusted}
 	body := w.blocks(blocksOf(d), 0)
 
 	var b strings.Builder
@@ -105,6 +138,7 @@ func metaOf(d *richdoc.Document, key string) string {
 // a footnote is.
 type writer struct {
 	footnotes []string
+	untrusted bool
 }
 
 // notes renders the collected footnote bodies, numbered in reference order.
@@ -214,7 +248,7 @@ func (w *writer) block(b richdoc.Block, depth int) string {
 		return fmt.Sprintf("%s<p class=\"math display\">\\[%s\\]</p>", pad, esc(n.TeX))
 
 	case richdoc.RawBlock:
-		if keepsRaw(n.Format) {
+		if keepsRaw(n.Format) && !w.untrusted {
 			return pad + n.Text
 		}
 		// Falls through to the empty return below, which is the ONE path that
@@ -258,13 +292,26 @@ func (w *writer) list(n richdoc.List, depth int) string {
 	// sub-list.
 	//
 	// So: tight only when every item can be written tight.
-	tight := n.Tight && w.everyItemIsOneParagraph(n.Items)
+	//
+	// ⛔ EACH ITEM IS RENDERED ONCE. Rendering has a side effect (a footnote's
+	// body is appended each time it is written) and a cost, so asking "is this
+	// item empty?" and "is it one paragraph?" by rendering it again, once per
+	// question and once per nesting level, took 3^depth renders — one footnote
+	// under ten nested lists gave 59 049 bodies and 1.8 MB.
+	items := make([][]liveBlock, len(n.Items))
+	tight := n.Tight
+	for i, item := range n.Items {
+		items[i] = w.renderLive(item.Blocks, depth+2)
+		if len(items[i]) > 1 || (len(items[i]) == 1 && !items[i][0].paragraph) {
+			tight = false
+		}
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s<%s%s%s>\n", pad, tag, start, classAttr(n.Classes))
-	for _, item := range n.Items {
+	for _, live := range items {
 		fmt.Fprintf(&b, "%s  <li>", pad)
-		b.WriteString(w.item(item, tight, depth+2))
+		b.WriteString(joinLive(live, tight, depth+2))
 		b.WriteString("</li>\n")
 	}
 	fmt.Fprintf(&b, "%s</%s>", pad, tag)
@@ -279,63 +326,62 @@ func (w *writer) list(n richdoc.List, depth int) string {
 // rendering, so a count said "not one paragraph" and the writer wrapped it in
 // <p>, while reading it back gave one paragraph and the next write unwrapped
 // it. The fuzz found it twice, in a list item and in a table cell.
-func (w *writer) live(bs []richdoc.Block) []richdoc.Block {
-	out := make([]richdoc.Block, 0, len(bs))
+//
+// A liveBlock is such a block with what it rendered to, so that nothing renders
+// twice: s is the whole block at the depth asked, and body is a paragraph's
+// inlines alone, for a tight item or a cell that unwraps it.
+type liveBlock struct {
+	s, body   string
+	paragraph bool
+}
+
+func (w *writer) renderLive(bs []richdoc.Block, depth int) []liveBlock {
+	out := make([]liveBlock, 0, len(bs))
 	for _, b := range bs {
-		if w.block(b, 0) != "" {
-			out = append(out, b)
+		if p, ok := b.(richdoc.Paragraph); ok {
+			body := w.flow(p.Inlines)
+			if body == "" {
+				continue
+			}
+			pad := strings.Repeat("  ", depth)
+			out = append(out, liveBlock{
+				s:         fmt.Sprintf("%s<p%s>%s</p>", pad, classAttr(p.Classes), body),
+				body:      body,
+				paragraph: true,
+			})
+			continue
+		}
+		if s := w.block(b, depth); s != "" {
+			out = append(out, liveBlock{s: s})
 		}
 	}
 	return out
 }
 
-// everyItemIsOneParagraph says whether a list can be written tight: an item
-// holding anything but a single paragraph needs a <p> or a nested block, and
-// either one makes the list loose when it is read back.
+// joinLive writes an item's or a cell's blocks: a lone paragraph unwrapped when
+// tight, nothing for an empty one, and otherwise the blocks on their own lines.
 //
-// An EMPTY item does not force loose — it writes as <li></li>, which carries no
-// paragraph at all.
-func (w *writer) everyItemIsOneParagraph(items []richdoc.ListItem) bool {
-	for _, item := range items {
-		live := w.live(item.Blocks)
-		switch len(live) {
-		case 0:
-			continue
-		case 1:
-			if _, ok := live[0].(richdoc.Paragraph); ok {
-				continue
-			}
-			return false
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// item renders one list item's blocks. A tight item unwraps a lone paragraph,
-// because a <p> inside an <li> is what makes a list loose.
-func (w *writer) item(item richdoc.ListItem, tight bool, depth int) string {
-	live := w.live(item.Blocks)
-	if tight && len(live) == 1 {
-		if p, ok := live[0].(richdoc.Paragraph); ok {
-			return w.flow(p.Inlines)
-		}
-	}
-	// ⛔ An empty item is still an item. Writing nothing inside the <li> keeps
-	// the bullet, which is what an empty bullet looks like; writing a paragraph
-	// would put a blank line in the middle of the list.
-	//
-	// ⛔ And "empty" is what the blocks RENDER to, not how many there are. An
-	// item holding one paragraph of nothing but space has a block and renders
-	// to nothing, and the first version wrote `<li>\n\n  </li>` for it — which
-	// reads back as `<li></li>` and made the second pass differ. The fuzz found
-	// it; counting blocks would never have.
-	body := w.blocks(item.Blocks, depth)
-	if body == "" {
+// ⛔ An empty item is still an item. Writing nothing inside the <li> keeps the
+// bullet, which is what an empty bullet looks like; writing a paragraph would
+// put a blank line in the middle of the list.
+//
+// ⛔ And "empty" is what the blocks RENDER to, not how many there are. An item
+// holding one paragraph of nothing but space has a block and renders to nothing,
+// and the first version wrote `<li>\n\n  </li>` for it — which reads back as
+// `<li></li>` and made the second pass differ. The fuzz found it; counting
+// blocks would never have.
+func joinLive(live []liveBlock, tight bool, depth int) string {
+	if len(live) == 0 {
 		return ""
 	}
-	return "\n" + body + "\n" + strings.Repeat("  ", depth-1)
+	if tight && len(live) == 1 && live[0].paragraph {
+		return live[0].body
+	}
+	parts := make([]string, len(live))
+	for i, l := range live {
+		parts[i] = l.s
+	}
+	return "\n" + strings.Join(parts, "\n") + "\n" + strings.Repeat("  ", depth-1)
 }
 
 // table renders a table with its caption, header and alignments.
@@ -378,18 +424,8 @@ func (w *writer) row(cells []richdoc.Cell, align []richdoc.Alignment, tag string
 // cell renders a cell's content, which is [richdoc.Cell.Content]'s answer: the
 // blocks when the producer filled them, and the flattened inlines otherwise.
 func (w *writer) cell(c richdoc.Cell, depth int) string {
-	blocks := w.live(c.Content())
-	if len(blocks) == 1 {
-		if p, ok := blocks[0].(richdoc.Paragraph); ok {
-			return w.flow(p.Inlines)
-		}
-	}
-	// Empty is what the blocks RENDER to, as in item above.
-	body := w.blocks(blocks, depth)
-	if body == "" {
-		return ""
-	}
-	return "\n" + body + "\n" + strings.Repeat("  ", depth-1)
+	// Rendered once, and empty is what the blocks RENDER to, as in a list item.
+	return joinLive(w.renderLive(c.Content(), depth), true, depth)
 }
 
 // spanAttr writes colspan and rowspan, which Parse reads back.
@@ -484,6 +520,9 @@ func (w *writer) inline(in richdoc.Inline) string {
 		// collapse on the way back whatever this writes.
 		return fmt.Sprintf("<code%s>%s</code>", classAttr(n.Classes), escFlow(n.Value))
 	case richdoc.Link:
+		if w.untrusted && !safeLink(n.URL) {
+			return w.inlines(n.Inlines)
+		}
 		return fmt.Sprintf("<a%s%s>%s</a>",
 			attrOf("href", n.URL), titleAttr(n.Title), w.inlines(n.Inlines))
 	case richdoc.Image:
@@ -493,7 +532,7 @@ func (w *writer) inline(in richdoc.Inline) string {
 	case richdoc.LineBreak:
 		return "<br>"
 	case richdoc.RawInline:
-		if keepsRaw(n.Format) {
+		if keepsRaw(n.Format) && !w.untrusted {
 			return n.Text
 		}
 		// Falls through to the empty return below, as RawBlock does.
@@ -523,6 +562,9 @@ func (w *writer) inline(in richdoc.Inline) string {
 // four fields Parse does not read back: what lays the page out does read them,
 // and dropping them would lose what the author wrote.
 func (w *writer) image(n richdoc.Image) string {
+	if w.untrusted && !safeImage(n.URL) {
+		return escFlow(n.Alt)
+	}
 	out := "<img" + attrOf("src", n.URL) + attrOf("alt", n.Alt) + titleAttr(n.Title)
 	if n.Width != "" {
 		out += attrOf("width", n.Width)
